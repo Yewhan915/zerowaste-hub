@@ -1,0 +1,216 @@
+rules_version = '2';
+
+// ZeroWaste Hub security rules.
+// The pages already filter data by role; these rules make the database enforce the same
+// boundaries, so a signed-in user cannot bypass the UI by querying Firestore directly.
+// Tests: tests/rules/firestore.rules.test.js (`npm run test:rules`).
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function uid() { return request.auth.uid; }
+    function role() {
+      return get(/databases/$(database)/documents/users/$(uid())).data.role;
+    }
+    function hasRole(r) { return signedIn() && exists(/databases/$(database)/documents/users/$(uid())) && role() == r; }
+    function isAdmin() { return hasRole('admin'); }
+    function changedOnly(keys) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys);
+    }
+    // Commission rate saved by the admin; 15% until one is saved (see src/utils/businessModel.js).
+    function platformRate() {
+      let path = /databases/$(database)/documents/settings/platform;
+      return exists(path) ? get(path).data.commissionRate : 0.15;
+    }
+    // Suspension is set by the admin. A suspended vendor sends nothing new; vendors only send
+    // items to a market that exists and is active.
+    function vendorActive() {
+      let path = /databases/$(database)/documents/vendors/$(uid());
+      return !exists(path) || get(path).data.get('status', 'active') != 'suspended';
+    }
+    function marketActive(marketId) {
+      let path = /databases/$(database)/documents/hostMarkets/$(marketId);
+      return exists(path) && get(path).data.get('status', 'active') == 'active';
+    }
+    // Orders, and their sales lines, move one step at a time.
+    function nextStatus(from, to) {
+      return (from == 'pending' && to == 'preparing')
+        || (from == 'preparing' && to == 'ready')
+        || (from == 'ready' && to == 'completed');
+    }
+
+    // ── users: own profile, or admin ──────────────────────────────────────────
+    match /users/{userId} {
+      allow read: if signedIn() && (uid() == userId || isAdmin());
+      // Registration: own document only, and never the admin role.
+      allow create: if signedIn() && uid() == userId
+        && request.resource.data.id == userId
+        && request.resource.data.role in ['customer', 'vendor', 'host_market'];
+      // Profile page: name only (the role cannot be changed by the user).
+      allow update: if signedIn() && uid() == userId && changedOnly(['name']);
+    }
+
+    // ── vendors: own profile, or admin ───────────────────────────────────────
+    match /vendors/{vendorId} {
+      allow read: if signedIn() && (uid() == vendorId || isAdmin());
+      allow create: if (hasRole('vendor') && uid() == vendorId
+          && request.resource.data.id == vendorId
+          && request.resource.data.status == 'active')
+        || isAdmin();
+      allow update, delete: if isAdmin();
+    }
+
+    // ── hostMarkets: readable by any signed-in user (market list, checkout) ──
+    match /hostMarkets/{marketId} {
+      allow read: if signedIn();
+      allow create: if (hasRole('host_market') && uid() == marketId
+          && request.resource.data.id == marketId
+          && request.resource.data.status == 'active')
+        || isAdmin();
+      // Status and pickup address are set by the admin.
+      allow update, delete: if isAdmin();
+    }
+
+    // ── submissions: the vendor who made it, the target market, or admin ────
+    match /submissions/{subId} {
+      allow read: if signedIn() && (resource.data.vendorId == uid()
+        || resource.data.hostMarketId == uid() || isAdmin());
+      allow create: if hasRole('vendor')
+        && request.resource.data.vendorId == uid()
+        && request.resource.data.status == 'pending'
+        && vendorActive()
+        && marketActive(request.resource.data.hostMarketId);
+      // Review: the target market moves a pending item to approved or rejected.
+      allow update: if hasRole('host_market')
+        && resource.data.hostMarketId == uid()
+        && resource.data.status == 'pending'
+        && request.resource.data.status in ['approved', 'rejected']
+        && changedOnly(['status', 'rejectionReason', 'reviewedAt', 'reviewedBy'])
+        && request.resource.data.reviewedBy == uid();
+      // The vendor may withdraw an item that has not been reviewed yet.
+      allow delete: if signedIn() && resource.data.vendorId == uid() && resource.data.status == 'pending';
+    }
+
+    // ── inventory ─────────────────────────────────────────────────────────────
+    match /inventory/{itemId} {
+      allow read: if signedIn();
+
+      // Approval: a market lists stock only for itself, from a submission sent to it.
+      // Admin may write demo (seed) stock.
+      allow create: if isAdmin()
+        || (hasRole('host_market')
+          && request.resource.data.hostMarketId == uid()
+          && exists(/databases/$(database)/documents/submissions/$(request.resource.data.submissionId))
+          && get(/databases/$(database)/documents/submissions/$(request.resource.data.submissionId)).data.hostMarketId == uid()
+          // The starting quantity lets the vendor see how much has sold.
+          && request.resource.data.quantity is int
+          && request.resource.data.initialQuantity == request.resource.data.quantity);
+
+      allow update: if isAdmin()
+        || (hasRole('host_market') && resource.data.hostMarketId == uid()
+          && request.resource.data.hostMarketId == uid())
+        || checkoutDecrement();
+
+      allow delete: if isAdmin() || (hasRole('host_market') && resource.data.hostMarketId == uid());
+
+      // Checkout: a customer may only lower the quantity of an available item,
+      // and the status must follow the new quantity.
+      function checkoutDecrement() {
+        let q = request.resource.data.quantity;
+        let s = request.resource.data.status;
+        return hasRole('customer')
+          && resource.data.status == 'available'
+          && changedOnly(['quantity', 'status'])
+          && q is int && q >= 0 && q < resource.data.quantity
+          && ((q == 0 && s == 'sold_out') || (q > 0 && s == 'available'));
+      }
+    }
+
+    // ── orders: the customer, the pickup market, or admin ───────────────────
+    match /orders/{orderId} {
+      allow read: if signedIn() && (resource.data.customerId == uid()
+        || resource.data.hostMarketId == uid() || isAdmin());
+
+      allow create: if (hasRole('customer')
+          && request.resource.data.customerId == uid()
+          && request.resource.data.status == 'pending'
+          && request.resource.data.hostMarketId is string
+          && request.resource.data.items is list && request.resource.data.items.size() > 0
+          && request.resource.data.totalAmount is number && request.resource.data.totalAmount >= 0
+          // The order keeps the commission rate in force when it was placed.
+          && (!('commissionRate' in request.resource.data) || request.resource.data.commissionRate == platformRate()))
+        // Admin writes the simulated demo history (Reseed); it is always flagged seed.
+        || (isAdmin() && request.resource.data.seed == true);
+
+      // The pickup market advances the status one step at a time.
+      allow update: if hasRole('host_market')
+        && resource.data.hostMarketId == uid()
+        && changedOnly(['status'])
+        && nextStatus(resource.data.status, request.resource.data.status);
+
+      // Only demo history is ever deleted (Reseed); real orders stay.
+      allow delete: if isAdmin() && resource.data.get('seed', false) == true;
+    }
+
+    // ── sales: one line per order item; the ledger behind every dashboard ────
+    // No customer details are copied here (data minimisation).
+    match /sales/{saleId} {
+      allow read: if signedIn() && (resource.data.vendorId == uid()
+        || resource.data.hostMarketId == uid() || isAdmin());
+
+      // Checkout writes the lines in the same transaction as the order;
+      // admin writes demo history and backfills lines for older orders.
+      allow create: if (hasRole('customer') && checkoutSale()) || isAdmin();
+
+      // The pickup market keeps each line's status in step with the order.
+      allow update: if hasRole('host_market')
+        && resource.data.hostMarketId == uid()
+        && changedOnly(['status'])
+        && nextStatus(resource.data.status, request.resource.data.status);
+
+      allow delete: if isAdmin() && resource.data.get('seed', false) == true;
+
+      // Every value must match the order line, the stock item and the order's commission rate.
+      function checkoutSale() {
+        let sale = request.resource.data;
+        let order = getAfter(/databases/$(database)/documents/orders/$(sale.orderId)).data;
+        let line = order.items[sale.lineIndex];
+        let item = get(/databases/$(database)/documents/inventory/$(sale.inventoryId)).data;
+        return sale.keys().hasOnly(['orderId', 'lineIndex', 'inventoryId', 'vendorId', 'vendorName',
+            'hostMarketId', 'name', 'category', 'qty', 'unitPrice', 'approvedPrice', 'discountPercentage',
+            'lineTotal', 'commissionRate', 'commissionAmount', 'netAmount', 'status', 'seed', 'createdAt'])
+          && saleId == sale.orderId + '_' + string(sale.lineIndex)
+          && order.customerId == uid()
+          && order.status == 'pending'
+          && sale.hostMarketId == order.hostMarketId
+          && sale.inventoryId == line.inventoryId
+          && sale.qty == line.qty
+          && sale.unitPrice == line.discountedPrice
+          && sale.approvedPrice == line.approvedPrice
+          && sale.discountPercentage == line.discountPercentage
+          && sale.vendorId == item.vendorId
+          && sale.vendorName == item.get('vendorName', '')
+          && sale.name == item.name
+          && sale.category == item.get('category', '')
+          && sale.commissionRate == order.commissionRate
+          && math.abs(sale.lineTotal - sale.qty * sale.unitPrice) < 0.01
+          && math.abs(sale.commissionAmount - sale.lineTotal * sale.commissionRate) < 0.01
+          && math.abs(sale.netAmount - (sale.lineTotal - sale.commissionAmount)) < 0.01
+          && sale.status == 'pending'
+          && sale.seed == false
+          && sale.createdAt == request.time;
+      }
+    }
+
+    // ── settings/platform: commission rate (and Business Model assumptions) ──
+    match /settings/{key} {
+      allow read: if signedIn();
+      allow create, update: if isAdmin() && key == 'platform'
+        && request.resource.data.commissionRate is number
+        && request.resource.data.commissionRate >= 0
+        && request.resource.data.commissionRate <= 0.5;
+    }
+
+    // Everything else is closed.
+  }
+}
